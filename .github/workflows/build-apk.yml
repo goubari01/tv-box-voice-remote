@@ -22,6 +22,12 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Fix AndroidManifest namespace
+        run: |
+          NS="http://schemas.""android.com""/apk/res/android"
+          sed -i "s|xmlns:android=\"[^\"]*\"|xmlns:android=\"${NS}\"|g" app/src/main/AndroidManifest.xml
+          head -n 3 app/src/main/AndroidManifest.xml
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
