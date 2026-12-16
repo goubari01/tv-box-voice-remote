@@ -1,6 +1,7 @@
 package com.example.tvboxremote
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -12,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,8 +30,26 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import dadb.Dadb
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val PREFS_NAME = "tv_box_remote_prefs"
+private const val KEY_LAST_IP = "last_ip"
+private const val KEY_SAVED_DEVICES = "saved_devices"
+private const val KEY_LAST_STORAGE = "last_storage"
+private const val KEY_LAST_MEMORY = "last_memory"
+private const val KEY_LAST_SEEN = "last_seen"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,14 +62,86 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private suspend fun runAdbShell(host: String, command: String): Result<String> =
+private fun parseHostAndPort(rawInput: String, defaultPort: Int = 5555): Pair<String, Int> {
+    val cleaned = rawInput.trim()
+    val host = cleaned.substringBefore(":").trim()
+    val port = cleaned.substringAfter(":", "").toIntOrNull()?.takeIf { it in 1..65535 } ?: defaultPort
+    return host to port
+}
+
+private suspend fun runAdbShell(target: String, command: String): Result<String> =
     withContext(Dispatchers.IO) {
         runCatching {
-            Dadb.create(host, 5555).use { adb ->
+            val (host, port) = parseHostAndPort(target)
+            Dadb.create(host, port).use { adb ->
                 adb.shell(command).output.trim()
             }
         }
     }
+
+private suspend fun isDirectPortReachable(target: String, timeoutMs: Int = 400): Boolean =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val (host, port) = parseHostAndPort(target)
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host, port), timeoutMs)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+private fun detectLocalSubnetPrefix(): String? = runCatching {
+    NetworkInterface.getNetworkInterfaces().toList()
+        .asSequence()
+        .filter { it.isUp && !it.isLoopback }
+        .flatMap { it.inetAddresses.toList().asSequence() }
+        .filterIsInstance<Inet4Address>()
+        .mapNotNull { it.hostAddress }
+        .firstOrNull { !it.startsWith("127.") }
+        ?.substringBeforeLast('.')
+}.getOrNull()
+
+private suspend fun discoverAdbDevices(subnetPrefix: String): List<String> =
+    withContext(Dispatchers.IO) {
+        coroutineScope {
+            (1..254).chunked(32).flatMap { batch ->
+                batch.map { lastOctet ->
+                    async {
+                        val candidate = "$subnetPrefix.$lastOctet"
+                        val open = runCatching {
+                            Socket().use { socket ->
+                                socket.connect(InetSocketAddress(candidate, 5555), 250)
+                                true
+                            }
+                        }.getOrDefault(false)
+                        if (open) candidate else null
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        }
+    }
+
+private fun loadDevices(context: Context): List<Pair<String, String>> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_SAVED_DEVICES, null).orEmpty()
+    val parsed = raw.lines()
+        .mapNotNull { line ->
+            val parts = line.split("|", limit = 2)
+            if (parts.size == 2 && parts[1].isNotBlank()) parts[0] to parts[1] else null
+        }
+    return if (parsed.isNotEmpty()) parsed else listOf("android_tv_box" to "192.168.1.100")
+}
+
+private fun saveDevices(context: Context, devices: List<Pair<String, String>>) {
+    val encoded = devices.distinctBy { it.second }.joinToString("\n") { "${it.first}|${it.second}" }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_SAVED_DEVICES, encoded)
+        .apply()
+}
+
+private fun currentTimeLabel(): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
 private fun voiceTextToAdbCommand(raw: String): String {
     val text = raw.lowercase().trim()
@@ -81,167 +173,76 @@ private fun voiceTextToAdbCommand(raw: String): String {
 @Composable
 fun TvRemoteScreen() {
     val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     val scope = rememberCoroutineScope()
 
-    var ipAddress by remember { mutableStateOf("192.168.1.100") }
+    var savedDevices by remember { mutableStateOf(loadDevices(context)) }
+    var ipAddress by remember {
+        mutableStateOf(
+            prefs.getString(KEY_LAST_IP, null)
+                ?: savedDevices.firstOrNull()?.second
+                ?: "192.168.1.100"
+        )
+    }
+    var deviceName by remember {
+        mutableStateOf(
+            savedDevices.firstOrNull { it.second == ipAddress }?.first ?: "android_tv_box"
+        )
+    }
     var isConnected by remember { mutableStateOf(false) }
-    var statusNote by remember { mutableStateOf("غير متصل — أدخل IP جهاز Allwinner") }
-    var storageText by remember { mutableStateOf("—") }
-    var memoryText by remember { mutableStateOf("—") }
+    var isScanning by remember { mutableStateOf(false) }
+    var lastSeen by remember { mutableStateOf(prefs.getString(KEY_LAST_SEEN, "—") ?: "—") }
+    var statusNote by remember {
+        mutableStateOf("يُعاد الاتصال تلقائيًا عندما يعمل التلفاز مجددًا.")
+    }
+    var storageText by remember { mutableStateOf(prefs.getString(KEY_LAST_STORAGE, "—") ?: "—") }
+    var memoryText by remember { mutableStateOf(prefs.getString(KEY_LAST_MEMORY, "—") ?: "—") }
     var isListening by remember { mutableStateOf(false) }
     var lastVoiceText by remember { mutableStateOf("اضغط على زر الميكروفون وتحدث") }
 
-    fun sendKey(code: Int) {
-        scope.launch {
-            val res = runAdbShell(ipAddress, "input keyevent $code")
-            isConnected = res.isSuccess
-            if (res.isFailure) {
-                statusNote = "تعذّر الاتصال: ${res.exceptionOrNull()?.message ?: "خطأ شبكة"}"
-            }
-        }
+    fun rememberDevice(label: String, target: String) {
+        val cleanTarget = target.trim()
+        if (cleanTarget.isBlank()) return
+        val updated = (listOf(label to cleanTarget) + savedDevices.filterNot { it.second == cleanTarget })
+            .take(6)
+        savedDevices = updated
+        saveDevices(context, updated)
+        prefs.edit().putString(KEY_LAST_IP, cleanTarget).apply()
     }
 
-    fun refreshStats() {
-        scope.launch {
-            val df = runAdbShell(ipAddress, "df -h /data | tail -n 1")
-            val mem = runAdbShell(ipAddress, "head -n 2 /proc/meminfo")
-            if (df.isSuccess) {
-                isConnected = true
-                statusNote = "متصل بالجهاز ($ipAddress)"
-                val parts = df.getOrDefault("").split(Regex("\\s+"))
-                storageText = if (parts.size >= 4) {
-                    "المتاح ${parts[3]} من ${parts[1]}"
-                } else {
-                    df.getOrDefault("—")
-                }
-                val memLines = mem.getOrDefault("").lines()
-                val totalKb = Regex("\\d+").find(memLines.getOrNull(0).orEmpty())?.value?.toLongOrNull()
-                val freeKb = Regex("\\d+").find(memLines.getOrNull(1).orEmpty())?.value?.toLongOrNull()
-                memoryText = if (totalKb != null && freeKb != null) {
-                    "المتاح ${freeKb / 1024} / ${totalKb / 1024} MB"
-                } else {
-                    "—"
-                }
+    suspend fun checkAndRefresh(targetIp: String) {
+        val cleanIp = targetIp.trim()
+        if (cleanIp.isBlank()) return
+        val df = runAdbShell(cleanIp, "df -h /data | tail -n 1")
+        if (df.isSuccess) {
+            val mem = runAdbShell(cleanIp, "head -n 2 /proc/meminfo")
+            val model = runAdbShell(cleanIp, "getprop ro.product.model")
+                .getOrDefault("")
+                .ifBlank { deviceName }
+
+            val parts = df.getOrDefault("").split(Regex("\\s+"))
+            val newStorage = if (parts.size >= 4) {
+                "المتاح ${parts[3]} من ${parts[1]}"
             } else {
-                isConnected = false
-                statusNote = "غير متصل — تأكد من تفعيل ADB على المنفذ 5555"
+                df.getOrDefault("—")
             }
-        }
-    }
 
-    val speechRecognizer = remember { SpeechRecognizer.createSpeechRecognizer(context) }
-
-    DisposableEffect(speechRecognizer) {
-        speechRecognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                isListening = true
-                lastVoiceText = "جاري الاستماع..."
+            val memLines = mem.getOrDefault("").lines()
+            val totalKb = Regex("\\d+").find(memLines.getOrNull(0).orEmpty())?.value?.toLongOrNull()
+            val freeKb = Regex("\\d+").find(memLines.getOrNull(1).orEmpty())?.value?.toLongOrNull()
+            val newMemory = if (totalKb != null && freeKb != null) {
+                "المتاح ${freeKb / 1024} / ${totalKb / 1024} MB"
+            } else {
+                memoryText
             }
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() { isListening = false }
-            override fun onError(error: Int) {
-                isListening = false
-                lastVoiceText = "لم يُلتقط صوت واضح (رمز $error)"
-            }
-            override fun onResults(results: Bundle?) {
-                isListening = false
-                val spoken = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    .orEmpty()
-                if (spoken.isNotBlank()) {
-                    lastVoiceText = "الأمر: $spoken"
-                    val cmd = voiceTextToAdbCommand(spoken)
-                    scope.launch { runAdbShell(ipAddress, cmd) }
-                }
-            }
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        onDispose { speechRecognizer.destroy() }
-    }
 
-    fun beginListening() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-MA")
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "تحدث بأمر التحكم")
-        }
-        speechRecognizer.startListening(intent)
-    }
-
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) beginListening() else lastVoiceText = "يلزم السماح بصلاحية الميكروفون"
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFFEAF3FA))
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text("android_tv_box", fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text("Allwinner", fontSize = 14.sp, color = Color(0xFF4A5B6B))
-
-        Surface(
-            color = if (isConnected) Color(0xFFD6F5E3) else Color(0xFFDDE7F0),
-            shape = RoundedCornerShape(20.dp)
-        ) {
-            Text(
-                text = if (isConnected) "متصل" else "غير متصل",
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFFD7E6F5))
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = ipAddress,
-                    onValueChange = { ipAddress = it.trim() },
-                    label = { Text("عنوان IP للجهاز") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(statusNote, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    Spacer(Modifier.width(8.dp))
-                    Button(onClick = { refreshStats() }) {
-                        Text("إعادة الاتصال")
-                    }
-                }
-            }
-        }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text("التخزين الداخلي: $storageText", fontWeight = FontWeight.Medium)
-                Text("ذاكرة الوصول العشوائي: $memoryText", color = Color(0xFF4A5B6B))
-            }
-        }
-
+            val seenNow = currentTimeLabel()
+            isConnected = true
+            deviceName = model
+            storageText = newStorage
+            memoryText = newMemory
+            lastSeen = seenNow
+            statusNote = "متصل مباشر بالجهاز ($cleanIp)"
+            rememberDevice(model, cleanIp)
+            prefs.edit()
+                .putString(KEY_LAST_STORAGE, newStorage)
